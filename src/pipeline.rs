@@ -11,8 +11,9 @@
 //! identically either way. Keeping the decision logic here, source-agnostic, is what guarantees it.
 
 use crate::CaptureSettings;
+use crate::encoders::session::{HostPlanes, PlaneLayout};
 use crate::encoders::software::{
-    EncodedStripe, Nv12Planes, StripeState, acknowledge_reference, encode_cpu_from, held_input,
+    EncodedStripe, StripeState, acknowledge_reference, encode_cpu_from, held_input,
     invalidate_reference, release_input, stripes_held_still,
 };
 use crate::encoders::{self, Codec, FrameEncoder, FrameSource};
@@ -66,6 +67,10 @@ const STALL_TRIGGERS: u32 = 2;
 
 /// Seconds a constant-rate cleanup through the rate control flows at most.
 const CONVERGE_S: f64 = 10.0;
+
+/// How many times the rate a cleanup through the rate control ran at the stream's rate rises to
+/// before a still region that cleanup ended in is due another (`StripeState::rate_rose`).
+const CLEANUP_RATE_RISE: f64 = 2.0;
 
 /// Frame budgets the rate control's frames of a still screen exceed for a trigger period when it
 /// is pinned at its coarsest quantizer, refining nothing within the rate: NVENC's H.264 codes a
@@ -217,6 +222,10 @@ pub fn cleanup_due(
         st.dirty_run = st.dirty_run.saturating_add(1);
         st.no_motion_frame_count = 0;
         st.paint_over_sent = false;
+        st.rate_rerun = false;
+        if damage.is_motion() {
+            st.cleanup_kbps = 0;
+        }
         st.moved |= damage.is_motion();
         st.change_mass += match damage {
             Damage::Area(f) => f,
@@ -253,6 +262,7 @@ pub fn cleanup_due(
     st.paint_over_sent = true;
     st.moved = false;
     st.unclean_frames = 0;
+    st.cleanup_kbps = 0;
     st.cleanup_keyed = due == Cleanup::Key;
     if due == Cleanup::Key {
         st.change_mass = 0.0;
@@ -277,6 +287,25 @@ impl StripeState {
             if self.cleanup_keyed {
                 self.change_mass = self.change_mass.max(KEY_CLEANUP_MASS);
             }
+        }
+    }
+
+    /// The stream's constant rate rose to `kbps` (`X11Pipeline::update_rate`). A cleanup through
+    /// the rate control still running takes it on; one that ended at a rate `CLEANUP_RATE_RISE`
+    /// times under it runs again on the region's next still frame (`rate_rerun`), through the
+    /// rate control as before and without a key frame: it ended on what the lower rate had made
+    /// of the picture, and a region that holds still arms no other. x264's cleanup of dense text
+    /// at 1080p under a target of 1 Mbit/s ended at 25 dB, and the page held that once the target
+    /// came back to 8.
+    pub fn rate_rose(&mut self, kbps: i32) {
+        if self.cleanup_kbps <= 0 {
+            return;
+        }
+        if self.h264_burst_frames_remaining > 0 || self.sweep.is_some() {
+            self.cleanup_kbps = self.cleanup_kbps.max(kbps);
+        } else if f64::from(kbps) >= CLEANUP_RATE_RISE * f64::from(self.cleanup_kbps) {
+            self.rate_rerun = true;
+            self.cleanup_kbps = 0;
         }
     }
 
@@ -362,16 +391,17 @@ pub fn cleanup_pending(
         .unclean_frames
         .saturating_add(u32::from(!st.paint_over_sent));
     let motion = recent_motion(st.motion, trigger.max(1), false);
-    enabled
-        && due_cleanup(
-            st,
-            trigger.max(1),
-            start,
-            keys,
-            st.no_motion_frame_count.saturating_add(1),
-            unclean,
-            motion,
-        ) != Cleanup::None
+    st.rate_rerun
+        || enabled
+            && due_cleanup(
+                st,
+                trigger.max(1),
+                start,
+                keys,
+                st.no_motion_frame_count.saturating_add(1),
+                unclean,
+                motion,
+            ) != Cleanup::None
 }
 
 /// The still frames a refresh after the region moved waits for (`cleanup_due`'s `start`): a refresh
@@ -1120,6 +1150,8 @@ fn decide_constant_rate(
         damage,
     );
     let refresh_qp = held_refresh_quality(settings, encoder);
+    // A cleanup through the rate control that ended at a lower rate runs again (`rate_rose`).
+    let rerun = std::mem::take(&mut st.rate_rerun) && converges && !damage.is_dirty();
     // The bands of a sweep, each sized to a frame's budget, are coded at the paint-over quantizer:
     // the fallback of a cleanup through the rate control, and a held refresh swept outside Turbo
     // (libvpx's VP8 at 8 fps 0.5 Mbit/s 37.6 -> 42.8 dB). Under Turbo, whose frames between the
@@ -1166,7 +1198,7 @@ fn decide_constant_rate(
         }
         return d;
     }
-    if cleanup != Cleanup::None || recovery_idr {
+    if cleanup != Cleanup::None || recovery_idr || rerun {
         // A key frame asked for codes a clean region again at the stream's own quality: it is due
         // its cleanup again, as after a loss, a trigger period on. A periodic one is not: a cleanup
         // each interval would cost a held key frame each interval where the cleanup keys.
@@ -1187,13 +1219,14 @@ fn decide_constant_rate(
         } else if sweeps && cleanup == Cleanup::Refresh && !d.force_idr {
             sweep_refresh(st, &mut d, band_qp);
         }
-        if converges && cleanup != Cleanup::None && !d.force_idr {
+        if converges && (cleanup != Cleanup::None || rerun) && !d.force_idr {
             d.cap = Some(cleanup_cap(settings));
             st.cleanup_paced = true;
         }
-        if converges && (cleanup != Cleanup::None || (burst > 0 && recovery_idr)) {
-            if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr {
+        if converges && (cleanup != Cleanup::None || rerun || (burst > 0 && recovery_idr)) {
+            if (st.h264_burst_frames_remaining <= 0 && !st.settled) || recovery_idr || rerun {
                 st.h264_burst_frames_remaining = cleanup_frames(settings, encoder);
+                st.cleanup_kbps = settings.video_bitrate_kbps;
                 st.idle_frames = 0;
                 st.over_frames = 0;
                 st.same_frames = 0;
@@ -2111,6 +2144,12 @@ impl X11Pipeline {
     /// and reconfigures its encoder).
     pub fn update_rate(&mut self, bitrate_kbps: i32, vbv_multiplier: f64, fps: f64) {
         self.settings.video_bitrate_kbps = bitrate_kbps;
+        if self.settings.video_cbr_mode {
+            self.hw_state.rate_rose(bitrate_kbps);
+            self.stripes
+                .iter_mut()
+                .for_each(|st| st.rate_rose(bitrate_kbps));
+        }
         self.settings.video_vbv_multiplier = vbv_multiplier;
         if fps > 0.0 {
             self.settings.target_fps = fps;
@@ -2187,20 +2226,21 @@ impl X11Pipeline {
     }
 
     /// [`Self::process_reported`] for a frame its capture already converted to the picture the
-    /// session encodes (`planes`, where [`Self::takes_host_planes`]); `argb` is left unread. The
-    /// session reads the picture through the next frame's encode ([`Self::held_input`]).
+    /// session encodes (`planes`, in [`Self::host_planes`]' layout); `argb` is left unread. An
+    /// x264 session reads the picture through the next frame's encode ([`Self::held_input`]);
+    /// libvpx copies it in as it encodes.
     pub fn process_reported_planes(
         &mut self,
         argb: &[u8],
         stride: usize,
-        planes: &Nv12Planes,
+        planes: &HostPlanes,
         changed: &[Rectangle<i32, Physical>],
     ) -> Vec<EncodedStripe> {
         self.process_frame(argb, stride, Some(planes), changed, true)
     }
 
     /// The picture the session still reads after the last frame's encode returned, by its
-    /// [`Nv12Planes::id`], which its owner leaves unchanged until a later encode stops naming it
+    /// [`HostPlanes::id`], which its owner leaves unchanged until a later encode stops naming it
     /// or [`Self::release_input`].
     pub fn held_input(&self) -> Option<*const u8> {
         held_input(&self.stripes)
@@ -2211,14 +2251,19 @@ impl X11Pipeline {
         release_input(&mut self.stripes);
     }
 
-    /// Whether this pipeline encodes 8-bit 4:2:0 pictures a capture converts itself, as NV12
-    /// laid out for x264 (`Nv12Planes`): the x264 session of the CPU path.
-    pub fn takes_host_planes(&self) -> bool {
-        cfg!(feature = "gpl")
-            && self.hw.is_none()
-            && self.settings.codec == Codec::H264
-            && !self.settings.video_fullcolor
-            && encoders::software::h264_bit_depth(&self.settings) == 8
+    /// The 8-bit 4:2:0 picture a capture may convert for this pipeline itself, in the layout its
+    /// session encodes: NV12 laid out for x264 (`Nv12Planes`) for the x264 session of the CPU
+    /// path, the planes libvpx copies in for a libvpx session (`FrameEncoder::host_planes`),
+    /// and none for any other.
+    pub fn host_planes(&self) -> Option<PlaneLayout> {
+        match &self.hw {
+            Some(enc) => enc.host_planes(),
+            None => (cfg!(feature = "gpl")
+                && self.settings.codec == Codec::H264
+                && !self.settings.video_fullcolor
+                && encoders::software::h264_bit_depth(&self.settings) == 8)
+                .then_some(PlaneLayout::Nv12),
+        }
     }
 
     /// [`Self::process_damaged`], or [`Self::process_reported`] where `reported`, from `planes`
@@ -2227,7 +2272,7 @@ impl X11Pipeline {
         &mut self,
         argb: &[u8],
         stride: usize,
-        planes: Option<&Nv12Planes>,
+        planes: Option<&HostPlanes>,
         changed: &[Rectangle<i32, Physical>],
         reported: bool,
     ) -> Vec<EncodedStripe> {
@@ -2367,10 +2412,12 @@ impl X11Pipeline {
                 // beside it (`hash_beside`).
                 let beside = hashed.is_none() && turbo && !reported && self.settings.cleans_up();
                 let mut encode = || {
-                    if d.send {
-                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
-                    } else {
+                    if !d.send {
                         enc.push_held(fc)
+                    } else if let Some(planes) = planes.and_then(HostPlanes::i420) {
+                        enc.encode_planes(planes, fc, d.target_qp, force_idr)
+                    } else {
+                        enc.encode_host(argb, stride, false, fc, d.target_qp, force_idr)
                     }
                 };
                 let res = if on_device {
@@ -2536,7 +2583,7 @@ impl X11Pipeline {
                 encode_cpu_from(
                     &mut self.stripes,
                     argb,
-                    planes,
+                    planes.and_then(HostPlanes::nv12),
                     width,
                     height,
                     changed,
@@ -3284,6 +3331,66 @@ mod tests {
         assert_eq!(blinking, 20, "each blink and its refresh, and no more");
         run(&mut st, Damage::Area(1.0), 1);
         assert_eq!(run(&mut st, Damage::None, 20 * trigger), cleanup);
+    }
+
+    /// A cleanup through the rate control that ended at a cut rate is due again once the rate
+    /// comes back past `CLEANUP_RATE_RISE` times it, without a key frame; a smaller rise, as a
+    /// steer's routine step, arms none.
+    #[test]
+    fn a_cleanup_ended_at_a_cut_rate_runs_again_once_the_rate_comes_back() {
+        let mut s = CaptureSettings {
+            video_bitrate_kbps: 1000,
+            ..hw_settings()
+        };
+        let budget = frame_budget(s.video_bitrate_kbps, s.target_fps) as usize;
+        let crawling = EncoderQuality {
+            last: Some(38),
+            bytes: Some(budget / 2),
+            holds: true,
+            reopens: false,
+            keys: true,
+            band: None,
+            measures: false,
+            psnr: None,
+            refit: None,
+            follows_cap: false,
+            finer: 0,
+            ends_on_key: false,
+        };
+        let mut st = StripeState::default();
+        let mut frame = 0u16;
+        let mut still = |st: &mut StripeState, s: &CaptureSettings, frames: u16| {
+            (0..frames)
+                .map(|_| {
+                    frame += 1;
+                    decide_hw_fullframe(st, s, frame, Damage::None, false, false, crawling)
+                })
+                .filter(|d| d.send)
+                .collect::<Vec<_>>()
+        };
+        decide_hw_fullframe(&mut st, &s, 0, Damage::Area(1.0), false, false, crawling);
+        assert!(!still(&mut st, &s, 200).is_empty());
+        assert!(still(&mut st, &s, 200).is_empty(), "the cleanup ended");
+        s.video_bitrate_kbps = 1500;
+        st.rate_rose(s.video_bitrate_kbps);
+        assert!(
+            still(&mut st, &s, 200).is_empty(),
+            "a small rise arms nothing"
+        );
+        s.video_bitrate_kbps = 8000;
+        st.rate_rose(s.video_bitrate_kbps);
+        let again = still(&mut st, &s, 200);
+        assert!(!again.is_empty(), "the rate back arms the cleanup again");
+        assert!(again.iter().all(|d| !d.force_idr), "no key frame");
+        assert!(
+            still(&mut st, &s, 200).is_empty(),
+            "which ends as the first did"
+        );
+        st.rate_rose(s.video_bitrate_kbps * 4);
+        assert!(
+            !still(&mut st, &s, 200).is_empty(),
+            "and the next rise is judged against the rate it ran at"
+        );
     }
 
     #[test]
