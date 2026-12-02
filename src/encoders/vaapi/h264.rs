@@ -13,8 +13,9 @@
 
 use va_sys::*;
 
-use super::super::bits::{BitWriter, nal_unit};
+use super::super::bits::{BitWriter, nal_unit, timing_fields};
 use super::super::codec::h264_level;
+use super::super::sps::ColorSignal;
 use super::{Buffers, Frame, Negotiated};
 
 /// `log2_max_frame_num_minus4`: sixteen bits of `frame_num`, so the wrap that costs a key
@@ -76,13 +77,15 @@ impl Arm {
 
     /// The stream's sequence: the level the ladder names at this geometry and rate, never
     /// below the one the decoded picture buffer was sized for, the picture size in macroblocks
-    /// with the cropping that trims it, and the SPS and PPS the key frames carry.
+    /// with the cropping that trims it, the `color` the session declares in the VUI, and the
+    /// SPS and PPS the key frames carry.
     pub(super) fn configure(
         &mut self,
         n: &Negotiated,
         surface_width: u32,
         surface_height: u32,
         slices: (u32, u32),
+        color: ColorSignal,
     ) {
         self.mb_width = surface_width / 16;
         self.mb_height = surface_height / 16;
@@ -148,15 +151,16 @@ impl Arm {
         w.flag(false);
         w.flag(true);
         w.u(3, 5);
+        w.flag(color.full_range);
+        w.flag(true);
+        w.u(8, u64::from(color.primaries));
+        w.u(8, u64::from(color.transfer));
+        w.u(8, u64::from(color.matrix));
         w.flag(false);
         w.flag(true);
-        w.u(8, 1);
-        w.u(8, 1);
-        w.u(8, 1);
-        w.flag(false);
-        w.flag(true);
-        w.u(32, u64::from(n.fps.den));
-        w.u(32, 2 * u64::from(n.fps.num));
+        let (units, scale) = timing_fields(n.fps.den, 2 * u64::from(n.fps.num));
+        w.u(32, u64::from(units));
+        w.u(32, u64::from(scale));
         w.flag(true);
         w.flag(false);
         w.flag(false);

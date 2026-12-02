@@ -1,5 +1,5 @@
 > [!IMPORTANT]
-> **pixelflux is developed in [selkies-project/selkies](https://github.com/selkies-project/selkies/tree/main/crates/pixelflux). Open [issues](https://github.com/selkies-project/selkies/issues) and [pull requests](https://github.com/selkies-project/selkies/pulls) there, not here.** This repository mirrors Selkies' `crates/pixelflux` directory, without history, and will be archived before Selkies 2.4.0. pixelflux keeps its name and its Python API on PyPI, released from Selkies at Selkies' version; the first stable Selkies release with pixelflux in it is published here as a GitHub release. This tree is `crates/pixelflux` at selkies-project/selkies@b943f6b8dc902c30a9fddc710b63af46a6851bbf.
+> **pixelflux is developed in [selkies-project/selkies](https://github.com/selkies-project/selkies/tree/main/crates/pixelflux). Open [issues](https://github.com/selkies-project/selkies/issues) and [pull requests](https://github.com/selkies-project/selkies/pulls) there, not here.** This repository mirrors Selkies' `crates/pixelflux` directory, without history, and will be archived before Selkies 2.4.0. pixelflux keeps its name and its Python API on PyPI, released from Selkies at Selkies' version; the first stable Selkies release with pixelflux in it is published here as a GitHub release. This tree is `crates/pixelflux` at selkies-project/selkies@cf6900604aab03b139509c4a2a8ffb8a5e7d7803.
 
 <h1 align="center">pixelflux</h1>
 
@@ -826,7 +826,9 @@ so no frame is converted on a CPU core.
 The desktop source is sRGB, which shares BT.709's primaries and transfer function, so every
 session converts with the **BT.709 matrix** and declares it: the software encoders' host
 conversion, the VA-API convert (`scale_vaapi`), and NVENC's GPU kernel, at limited range for
-4:2:0 and full range for the software 4:4:4 sessions (x264, x265). Chroma sits at the center of
+4:2:0 and full range for the software 4:4:4 sessions (x264, x265). Intel's i965 VA-API driver
+converts to BT.601 whatever it is asked for, at limited range on Sandy Bridge and full range on
+later parts, so its H.264, H.265, and AV1 sessions declare that. Chroma sits at the center of
 each 2x2 block — the average of all four pixels — so the color a subpixel-antialiased glyph
 edge carries cancels instead of tinting the chroma plane.
 
