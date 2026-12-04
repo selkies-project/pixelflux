@@ -70,7 +70,7 @@ contains it.
 | CPython (`libpython`) | PSF-2.0 | permissive | both | extension module: symbols come from the hosting interpreter, nothing is linked | `pyo3` with `extension-module` |
 | glibc (`libc`, `libm`, `libpthread`, `libdl`) | LGPL-2.1-or-later | weak copyleft | both | linked shared libraries, as for every program; musllinux wheels use musl (MIT) | C runtime |
 | libgcc_s, libstdc++ | GPL-3.0-or-later WITH GCC-exception-3.1 | permissive in effect (the runtime library exception covers linked programs) | libgcc_s: both; libstdc++: whenever OpenH264 is compiled in, the only C++ code | linked shared libraries; excluded from the wheel | GCC runtime |
-| smithay (git dependency, rev `928d4a9b`) | MIT | permissive | both | Rust source, compiled in | the only non-crates.io crate; `deny.toml` allows exactly that repository |
+| smithay (git dependency on Selkies' fork `selkies-project/smithay`, rev `dc48932e`) | MIT | permissive | both | Rust source, compiled in | the only non-crates.io crate; `deny.toml` allows exactly that repository |
 
 ## Rust crates
 
@@ -198,7 +198,7 @@ tree, prints the full table of each configuration; the table below merges the tw
 | paste | 1.0.15 | MIT OR Apache-2.0 | permissive | both |  |
 | pastey | 0.1.1 | MIT OR Apache-2.0 | permissive | both |  |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | permissive | both |  |
-| pixelflux | 0.0.0 | MPL-2.0 | permissive (file-level copyleft) | both |  |
+| pixelflux | 2.3.0 | MPL-2.0 | permissive (file-level copyleft) | both |  |
 | pixman | 0.2.1 | MIT | permissive | both |  |
 | pixman-sys | 0.1.0 | MIT | permissive | both | libpixman-1 (MIT, permissive) |
 | png | 0.18.1 | MIT OR Apache-2.0 | permissive | both |  |
