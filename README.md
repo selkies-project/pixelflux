@@ -1,5 +1,5 @@
 > [!IMPORTANT]
-> **pixelflux is developed in [selkies-project/selkies](https://github.com/selkies-project/selkies/tree/main/crates/pixelflux). Open [issues](https://github.com/selkies-project/selkies/issues) and [pull requests](https://github.com/selkies-project/selkies/pulls) there, not here.** This repository mirrors Selkies' `crates/pixelflux` directory, without history, and will be archived before Selkies 2.4.0. pixelflux keeps its name and its Python API on PyPI, released from Selkies at Selkies' version; the first stable Selkies release with pixelflux in it is published here as a GitHub release. This tree is `crates/pixelflux` at selkies-project/selkies@bfc7d887b3f0ec0839f48741d57b1eb5fa963112.
+> **pixelflux is developed in [selkies-project/selkies](https://github.com/selkies-project/selkies/tree/main/crates/pixelflux). Open [issues](https://github.com/selkies-project/selkies/issues) and [pull requests](https://github.com/selkies-project/selkies/pulls) there, not here.** This repository mirrors Selkies' `crates/pixelflux` directory, without history, and will be archived before Selkies 2.4.0. pixelflux keeps its name and its Python API on PyPI, released from Selkies at Selkies' version; the first stable Selkies release with pixelflux in it is published here as a GitHub release. This tree is `crates/pixelflux` at selkies-project/selkies@7a3c2062c8111faea33e17bd55254480e98ecee6.
 
 <h1 align="center">pixelflux</h1>
 
@@ -711,13 +711,15 @@ curl -s -X POST http://localhost:5000/computer-use \
 # → X=500,Y=300
 ```
 
-**`wait`** - Pause execution for the specified duration (seconds). Durations are capped at 100 seconds.
+**`wait`** - Pause execution for the specified duration (seconds). Durations are capped at 100 seconds. Pass `until_change: true` or `since: <change_counter>` (from an earlier reply) to return as soon as the screen changes and holds still for `quiet_ms` (default 200 ms, 50–5000 ms), or report `"continuous_change"` when an animation such as a spinner never settles:
 
 ```bash
 curl -s -X POST http://localhost:5000/computer-use \
   -H "Authorization: Bearer $PIXELFLUX_CU_TOKEN" -H 'Content-Type: application/json' \
   -d '{"action":"wait","duration":0.5}'
 ```
+
+**`wait_for_change`** - Always performs the change-driven wait (default `duration: 10`, optional `since`, `quiet_ms`, and `display`), returning `status` (`"changed"`, `"continuous_change"`, or `"unchanged"`), `change_counter`, `changes`, `elapsed_ms`, and `region` when coordinates were reported. Every action reply also includes `change_counter`, and `screenshot` accepts optional `since` to skip PNG encoding (`{"unchanged":true,"change_counter":N}`) when nothing changed.
 
 **`zoom`** - Capture and return a cropped base64-encoded PNG of the specified framebuffer region (`[left, top, right, bottom]`):
 
