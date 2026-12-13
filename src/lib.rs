@@ -6673,23 +6673,14 @@ fn windows_on_display(
 /// and fractional scale, so a client draws at the new density rather than being stretched to
 /// it. The size a client keeps is the policy's business where one runs, and the fullscreen
 /// configure's otherwise.
-fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output, scale: f64) {
-    let scale = scale.max(0.1);
+fn announce_scale_to_windows(state: &AppState, display_id: u32, output: &Output) {
     for window in windows_on_display(state, display_id, output) {
         if let Some(surface) = window.wl_surface() {
-            output.enter(&surface);
-            with_states(&surface, |states| {
-                smithay::wayland::compositor::send_surface_state(
-                    &surface,
-                    states,
-                    scale.ceil() as i32,
-                    Transform::Normal,
-                );
-                smithay::wayland::fractional_scale::with_fractional_scale(states, |fs| {
-                    fs.set_preferred_scale(scale);
-                });
-            });
+            wayland::frontend::show_on_output(&surface, output);
         }
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        wayland::frontend::show_on_output(layer.wl_surface(), output);
     }
 }
 
@@ -6704,7 +6695,7 @@ fn configure_windows_for_mode(
     let scale = scale.max(0.1);
     let logical_width = (f64::from(width) / scale).round() as i32;
     let logical_height = (f64::from(height) / scale).round() as i32;
-    announce_scale_to_windows(state, display_id, output, scale);
+    announce_scale_to_windows(state, display_id, output);
     for window in windows_on_display(state, display_id, output) {
         if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
@@ -6822,7 +6813,7 @@ fn resize_output_on(state: &mut AppState, id: u32, width: i32, height: i32, scal
         }
     }
     if wayland::wm::active(state) {
-        announce_scale_to_windows(state, id, &output, scale);
+        announce_scale_to_windows(state, id, &output);
     } else {
         configure_windows_for_mode(state, id, &output, width, height, scale);
     }
@@ -7579,14 +7570,19 @@ fn run_wayland_thread(cfg: WaylandThreadConfig) {
     /// A pen's sample: the seat's tablet takes it on that pen's own pen or eraser tool, made on
     /// its first sample, which come into and leave proximity as a physical tool would, so a
     /// toolkit sees a tablet device with its pressure, tilt and twist (Xwayland turns it into
-    /// XInput tablet devices). A client that bound no tablet gets the pen as the pointer instead,
-    /// with the contact as the left button, and so does a nested host's seat, which has no
-    /// tablet; the choice holds for a whole stroke. A gone pen's tools are removed.
+    /// XInput tablet devices); a host session takes it on its uinput tablet. A client that bound
+    /// no tablet gets the pen as the pointer instead, with the contact as the left button, and
+    /// so does a host session without that tablet; the choice holds for a whole stroke. A gone
+    /// pen's tools are removed.
     fn handle_pen(state: &mut AppState, s: PenSample) {
         use smithay::backend::input::{
             TabletToolCapabilities, TabletToolDescriptor, TabletToolType,
         };
         use smithay::input::tablet::{TabletDescriptor, TabletSeatTrait};
+        if let Some(host) = state.host.as_ref().filter(|host| host.has_tablet()) {
+            host.pen(&s);
+            return;
+        }
         let tablet_seat = state.seat.tablet_seat();
         let dh = state.dh.clone();
         let descriptor = |tool_type, end: u64| TabletToolDescriptor {
